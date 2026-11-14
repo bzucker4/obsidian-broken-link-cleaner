@@ -11,11 +11,13 @@ import {
 interface CleanerSettings {
   excludeFolders: string;
   ignoreCase: boolean;
+  autoFixThreshold: number;
 }
 
 const DEFAULT_SETTINGS: CleanerSettings = {
   excludeFolders: "",
   ignoreCase: true,
+  autoFixThreshold: 0.6,
 };
 
 interface BrokenLink {
@@ -23,6 +25,8 @@ interface BrokenLink {
   raw: string;
   target: string;
   line: number;
+  suggestion?: string;
+  score?: number;
 }
 
 export default class BrokenLinkCleaner extends Plugin {
@@ -54,8 +58,9 @@ export default class BrokenLinkCleaner extends Plugin {
 
   async scan(): Promise<BrokenLink[]> {
     const files = this.app.vault.getMarkdownFiles().filter((f) => !this.isExcluded(f.path));
-    const names = new Set(
-      files.map((f) => (this.settings.ignoreCase ? f.basename.toLowerCase() : f.basename))
+    const names = files.map((f) => f.basename);
+    const nameSet = new Set(
+      names.map((n) => (this.settings.ignoreCase ? n.toLowerCase() : n))
     );
     const results: BrokenLink[] = [];
     const linkRe = /\[\[([^\]|#]+)(?:#[^\]|]*)?(?:\|[^\]]*)?\]\]/g;
@@ -69,13 +74,58 @@ export default class BrokenLinkCleaner extends Plugin {
         while ((match = linkRe.exec(lines[i])) !== null) {
           const target = match[1].trim();
           const key = this.settings.ignoreCase ? target.toLowerCase() : target;
-          if (!names.has(key) && !this.existsAsPath(target)) {
-            results.push({ file, raw: match[0], target, line: i + 1 });
+          if (!nameSet.has(key) && !this.existsAsPath(target)) {
+            const suggestion = this.bestMatch(target, names);
+            results.push({
+              file,
+              raw: match[0],
+              target,
+              line: i + 1,
+              suggestion: suggestion?.name,
+              score: suggestion?.score,
+            });
           }
         }
       }
     }
     return results;
+  }
+
+  private bestMatch(target: string, names: string[]): { name: string; score: number } | null {
+    let best: { name: string; score: number } | null = null;
+    const t = this.settings.ignoreCase ? target.toLowerCase() : target;
+    for (const name of names) {
+      const n = this.settings.ignoreCase ? name.toLowerCase() : name;
+      const score = this.similarity(t, n);
+      if (score >= this.settings.autoFixThreshold && (!best || score > best.score)) {
+        best = { name, score };
+      }
+    }
+    return best;
+  }
+
+  private similarity(a: string, b: string): number {
+    if (a === b) return 1;
+    const longer = a.length > b.length ? a : b;
+    const shorter = a.length > b.length ? b : a;
+    if (longer.length === 0) return 1;
+    const dist = this.levenshtein(longer, shorter);
+    return (longer.length - dist) / longer.length;
+  }
+
+  private levenshtein(a: string, b: string): number {
+    const m = a.length;
+    const n = b.length;
+    const dp: number[][] = Array.from({ length: m + 1 }, () => Array(n + 1).fill(0));
+    for (let i = 0; i <= m; i++) dp[i][0] = i;
+    for (let j = 0; j <= n; j++) dp[0][j] = j;
+    for (let i = 1; i <= m; i++) {
+      for (let j = 1; j <= n; j++) {
+        const cost = a[i - 1] === b[j - 1] ? 0 : 1;
+        dp[i][j] = Math.min(dp[i - 1][j] + 1, dp[i][j - 1] + 1, dp[i - 1][j - 1] + cost);
+      }
+    }
+    return dp[m][n];
   }
 
   private existsAsPath(target: string): boolean {
@@ -91,6 +141,31 @@ export default class BrokenLinkCleaner extends Plugin {
     return folders.some((f) => path.startsWith(f));
   }
 
+  async fixLinks(items: BrokenLink[]) {
+    const fixable = items.filter((i) => i.suggestion);
+    if (fixable.length === 0) {
+      new Notice("No fixable links selected");
+      return;
+    }
+    const byFile = new Map<string, BrokenLink[]>();
+    for (const item of fixable) {
+      const list = byFile.get(item.file.path) || [];
+      list.push(item);
+      byFile.set(item.file.path, list);
+    }
+    for (const [path, links] of byFile) {
+      const file = this.app.vault.getAbstractFileByPath(path);
+      if (!(file instanceof TFile)) continue;
+      let content = await this.app.vault.read(file);
+      for (const link of links) {
+        const fixed = link.raw.replace(link.target, link.suggestion || link.target);
+        content = content.split(link.raw).join(fixed);
+      }
+      await this.app.vault.modify(file, content);
+    }
+    new Notice(`Fixed ${fixable.length} link${fixable.length > 1 ? "s" : ""}`);
+  }
+
   async removeLinks(items: BrokenLink[]) {
     const byFile = new Map<string, BrokenLink[]>();
     for (const item of items) {
@@ -98,7 +173,6 @@ export default class BrokenLinkCleaner extends Plugin {
       list.push(item);
       byFile.set(item.file.path, list);
     }
-
     for (const [path, links] of byFile) {
       const file = this.app.vault.getAbstractFileByPath(path);
       if (!(file instanceof TFile)) continue;
@@ -130,7 +204,10 @@ class ReviewModal extends Modal {
     contentEl.empty();
     contentEl.addClass("broken-link-modal");
     contentEl.createEl("h2", { text: "Broken links", cls: "modal-title" });
-    contentEl.createEl("p", { text: `${this.links.length} broken link${this.links.length > 1 ? "s" : ""} found.` });
+    const fixable = this.links.filter((l) => l.suggestion).length;
+    contentEl.createEl("p", {
+      text: `${this.links.length} broken · ${fixable} can be auto-fixed`,
+    });
 
     const checks: Array<{ item: BrokenLink; selected: boolean }> = [];
 
@@ -140,8 +217,11 @@ class ReviewModal extends Modal {
       cb.checked = true;
       const label = row.createEl("label");
       label.createEl("div", { text: link.raw });
+      const suggestionText = link.suggestion
+        ? `→ ${link.suggestion} (${Math.round((link.score || 0) * 100)}%)`
+        : "No close match";
       label.createEl("div", {
-        text: `${link.file.basename}:${link.line} → ${link.target}`,
+        text: `${link.file.basename}:${link.line} ${suggestionText}`,
         cls: "link-target",
       });
       label.prepend(cb);
@@ -153,12 +233,21 @@ class ReviewModal extends Modal {
     }
 
     const buttonRow = contentEl.createDiv({ cls: "modal-button-row" });
+
+    const fixBtn = buttonRow.createEl("button", { text: "Fix selected" });
+    fixBtn.onclick = () => {
+      const selected = checks.filter((c) => c.selected).map((c) => c.item);
+      void this.plugin.fixLinks(selected);
+      this.close();
+    };
+
     const removeBtn = buttonRow.createEl("button", { text: "Remove selected" });
     removeBtn.onclick = () => {
       const selected = checks.filter((c) => c.selected).map((c) => c.item);
       void this.plugin.removeLinks(selected);
       this.close();
     };
+
     const cancelBtn = buttonRow.createEl("button", { text: "Cancel" });
     cancelBtn.onclick = () => this.close();
   }
@@ -185,6 +274,19 @@ class CleanerSettingTab extends PluginSettingTab {
           this.plugin.settings.ignoreCase = v;
           await this.plugin.saveSettings();
         })
+      );
+
+    new Setting(containerEl)
+      .setName("Auto-fix threshold")
+      .setDesc("Minimum similarity (0–1) to suggest a fix")
+      .addSlider((s) =>
+        s
+          .setLimits(0.3, 0.9, 0.05)
+          .setValue(this.plugin.settings.autoFixThreshold)
+          .onChange(async (v) => {
+            this.plugin.settings.autoFixThreshold = v;
+            await this.plugin.saveSettings();
+          })
       );
 
     new Setting(containerEl)
