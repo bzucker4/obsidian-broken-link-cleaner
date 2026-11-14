@@ -7,9 +7,12 @@ Find broken `[[wikilinks]]` in your vault and remove them after review.
 ## Features
 
 - Command and ribbon icon: **Find broken links**
+- Command: **Find broken links in current note**
 - Scans markdown files for wikilinks that don't match any note
 - Review modal with checkboxes showing the link and its location
 - Auto-fix: suggests the closest matching note and replaces the link
+- High-confidence auto-fix button (default 80%+)
+- Respects frontmatter aliases as valid targets
 - Remove selected broken links in one click
 - Ignore case and exclude folders
 

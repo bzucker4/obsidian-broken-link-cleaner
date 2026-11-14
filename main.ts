@@ -1,5 +1,6 @@
 import {
   App,
+  MarkdownView,
   Modal,
   Notice,
   Plugin,
@@ -12,12 +13,16 @@ interface CleanerSettings {
   excludeFolders: string;
   ignoreCase: boolean;
   autoFixThreshold: number;
+  highConfidenceThreshold: number;
+  respectAliases: boolean;
 }
 
 const DEFAULT_SETTINGS: CleanerSettings = {
   excludeFolders: "",
   ignoreCase: true,
   autoFixThreshold: 0.6,
+  highConfidenceThreshold: 0.8,
+  respectAliases: true,
 };
 
 interface BrokenLink {
@@ -41,6 +46,12 @@ export default class BrokenLinkCleaner extends Plugin {
       callback: () => void this.findBroken(),
     });
 
+    this.addCommand({
+      id: "find-broken-links-current",
+      name: "Find broken links in current note",
+      callback: () => void this.findBrokenCurrent(),
+    });
+
     this.addRibbonIcon("unlink", "Find broken links", () => void this.findBroken());
 
     this.addSettingTab(new CleanerSettingTab(this.app, this));
@@ -56,12 +67,30 @@ export default class BrokenLinkCleaner extends Plugin {
     new ReviewModal(this.app, this, broken).open();
   }
 
-  async scan(): Promise<BrokenLink[]> {
-    const files = this.app.vault.getMarkdownFiles().filter((f) => !this.isExcluded(f.path));
-    const names = files.map((f) => f.basename);
+  async findBrokenCurrent() {
+    const view = this.app.workspace.getActiveViewOfType(MarkdownView);
+    const file = view?.file;
+    if (!file) {
+      new Notice("Open a markdown note first");
+      return;
+    }
+    new Notice("Scanning current note…");
+    const broken = await this.scan([file]);
+    if (broken.length === 0) {
+      new Notice("No broken links in current note");
+      return;
+    }
+    new ReviewModal(this.app, this, broken).open();
+  }
+
+  async scan(onlyFiles?: TFile[]): Promise<BrokenLink[]> {
+    const allFiles = this.app.vault.getMarkdownFiles().filter((f) => !this.isExcluded(f.path));
+    const files = onlyFiles || allFiles;
+    const names = allFiles.map((f) => f.basename);
     const nameSet = new Set(
       names.map((n) => (this.settings.ignoreCase ? n.toLowerCase() : n))
     );
+    const aliasSet = this.settings.respectAliases ? await this.collectAliases(allFiles) : new Set<string>();
     const results: BrokenLink[] = [];
     const linkRe = /\[\[([^\]|#]+)(?:#[^\]|]*)?(?:\|[^\]]*)?\]\]/g;
 
@@ -74,7 +103,7 @@ export default class BrokenLinkCleaner extends Plugin {
         while ((match = linkRe.exec(lines[i])) !== null) {
           const target = match[1].trim();
           const key = this.settings.ignoreCase ? target.toLowerCase() : target;
-          if (!nameSet.has(key) && !this.existsAsPath(target)) {
+          if (!nameSet.has(key) && !aliasSet.has(key) && !this.existsAsPath(target)) {
             const suggestion = this.bestMatch(target, names);
             results.push({
               file,
@@ -89,6 +118,22 @@ export default class BrokenLinkCleaner extends Plugin {
       }
     }
     return results;
+  }
+
+  private async collectAliases(files: TFile[]): Promise<Set<string>> {
+    const aliases = new Set<string>();
+    for (const file of files) {
+      const cache = this.app.metadataCache.getFileCache(file);
+      const fm = cache?.frontmatter;
+      const raw = fm?.aliases;
+      if (!raw) continue;
+      const list = Array.isArray(raw) ? raw : [raw];
+      for (const a of list) {
+        const s = String(a).trim();
+        if (s) aliases.add(this.settings.ignoreCase ? s.toLowerCase() : s);
+      }
+    }
+    return aliases;
   }
 
   private bestMatch(target: string, names: string[]): { name: string; score: number } | null {
@@ -234,6 +279,16 @@ class ReviewModal extends Modal {
 
     const buttonRow = contentEl.createDiv({ cls: "modal-button-row" });
 
+    const highBtn = buttonRow.createEl("button", { text: "Fix high-confidence" });
+    highBtn.onclick = () => {
+      const threshold = this.plugin.settings.highConfidenceThreshold;
+      const selected = checks
+        .filter((c) => c.selected && (c.item.score || 0) >= threshold)
+        .map((c) => c.item);
+      void this.plugin.fixLinks(selected);
+      this.close();
+    };
+
     const fixBtn = buttonRow.createEl("button", { text: "Fix selected" });
     fixBtn.onclick = () => {
       const selected = checks.filter((c) => c.selected).map((c) => c.item);
@@ -277,6 +332,16 @@ class CleanerSettingTab extends PluginSettingTab {
       );
 
     new Setting(containerEl)
+      .setName("Respect aliases")
+      .setDesc("Treat frontmatter aliases as valid link targets")
+      .addToggle((t) =>
+        t.setValue(this.plugin.settings.respectAliases).onChange(async (v) => {
+          this.plugin.settings.respectAliases = v;
+          await this.plugin.saveSettings();
+        })
+      );
+
+    new Setting(containerEl)
       .setName("Auto-fix threshold")
       .setDesc("Minimum similarity (0–1) to suggest a fix")
       .addSlider((s) =>
@@ -285,6 +350,19 @@ class CleanerSettingTab extends PluginSettingTab {
           .setValue(this.plugin.settings.autoFixThreshold)
           .onChange(async (v) => {
             this.plugin.settings.autoFixThreshold = v;
+            await this.plugin.saveSettings();
+          })
+      );
+
+    new Setting(containerEl)
+      .setName("High-confidence threshold")
+      .setDesc("Minimum score for the Fix high-confidence button")
+      .addSlider((s) =>
+        s
+          .setLimits(0.5, 0.95, 0.05)
+          .setValue(this.plugin.settings.highConfidenceThreshold)
+          .onChange(async (v) => {
+            this.plugin.settings.highConfidenceThreshold = v;
             await this.plugin.saveSettings();
           })
       );
