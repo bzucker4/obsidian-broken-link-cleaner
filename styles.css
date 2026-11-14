@@ -1,0 +1,26 @@
+.broken-link-modal .link-row {
+  display: flex;
+  align-items: center;
+  gap: 0.5em;
+  margin: 0.4em 0;
+}
+
+.broken-link-modal .link-row label {
+  flex: 1;
+  cursor: pointer;
+}
+
+.broken-link-modal .link-target {
+  color: var(--text-muted);
+  font-size: 0.85em;
+}
+
+.broken-link-modal .modal-button-row {
+  margin-top: 1em;
+  display: flex;
+  gap: 0.5em;
+}
+
+.broken-link-modal .modal-title {
+  margin-top: 0;
+}
