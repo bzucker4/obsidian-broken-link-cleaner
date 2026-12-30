@@ -99,3 +99,17 @@ test("only links Obsidian can't resolve are broken: images and subfolder notes a
     ["Gone"]
   );
 });
+
+test("a note name with a dot still gets a suggestion", () => {
+  assert.equal(pointsAtNote("Project.v2"), true);
+  assert.equal(pointsAtNote("Meeting 2026.12.30"), true);
+  assert.equal(pointsAtNote("Board.canvas"), false);
+  assert.equal(bestMatch("Projet.v2", ["Project.v2", "Recipes"], 0.6, true)?.name, "Project.v2");
+});
+
+test("note names with emoji compare by character", () => {
+  assert.equal(similarity("🚀 Launch plan", "🚀 Launch plan"), 1);
+  const score = similarity("🚀 Lanch plan", "🚀 Launch plan");
+  assert.ok(Number.isFinite(score) && score > 0.9, `score was ${score}`);
+  assert.equal(bestMatch("🚀 Lanch plan", ["🚀 Launch plan"], 0.6, true)?.name, "🚀 Launch plan");
+});
