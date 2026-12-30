@@ -1,6 +1,6 @@
 # Broken Link Cleaner
 
-Find broken `[[wikilinks]]` in your vault and remove them after review.
+Find broken `[[wikilinks]]` in your vault and fix or unlink them after review.
 
 [![Sponsor](https://img.shields.io/badge/sponsor-30363D?style=for-the-badge&logo=GitHub-Sponsors&logoColor=%23EA4AAA)](https://github.com/sponsors/bzucker4)
 
@@ -8,12 +8,12 @@ Find broken `[[wikilinks]]` in your vault and remove them after review.
 
 - Command and ribbon icon: **Find broken links**
 - Command: **Find broken links in current note**
-- Scans markdown files for wikilinks that don't match any note
+- Finds wikilinks that Obsidian can't resolve. Links to images, PDFs and notes in subfolders count as working, and links inside code blocks are ignored
 - Review modal with checkboxes showing the link and its location
 - Auto-fix: suggests the closest matching note and replaces the link
 - High-confidence auto-fix button (default 80%+)
 - Respects frontmatter aliases as valid targets
-- Remove selected broken links in one click
+- Remove selected broken links after a confirmation: each link keeps its words and loses only its brackets, and embeds of missing files are removed
 - Ignore case and exclude folders
 
 ## Setup
