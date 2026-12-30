@@ -16,11 +16,20 @@ export function extensionOf(linkpath: string): string {
   return dot > 0 ? name.slice(dot + 1).toLowerCase() : "";
 }
 
+/**
+ * Extensions of files that are not notes: images, audio, video, PDFs, canvases, bases and common office or archive files.
+ * Anything else after a dot, like "v2" in "Project.v2", is treated as part of a note's name.
+ */
+const NON_NOTE_EXTENSIONS = new Set([
+  "png", "jpg", "jpeg", "gif", "bmp", "svg", "webp", "avif", "heic", "tif", "tiff", "ico",
+  "mp3", "wav", "m4a", "ogg", "flac", "aac", "3gp",
+  "mp4", "webm", "ogv", "mov", "mkv", "avi",
+  "pdf", "canvas", "base", "excalidraw",
+  "doc", "docx", "xls", "xlsx", "ppt", "pptx", "csv", "zip",
+]);
+
 /** True when a link points at a note, so another note's name makes sense as a fix. Links to images, PDFs and other files don't. */
-export const pointsAtNote = (linkpath: string): boolean => {
-  const ext = extensionOf(linkpath);
-  return ext === "" || ext === "md";
-};
+export const pointsAtNote = (linkpath: string): boolean => !NON_NOTE_EXTENSIONS.has(extensionOf(linkpath));
 
 const prefixOf = (original: string): string => (isEmbed(original) ? "![[" : "[[");
 
@@ -68,22 +77,24 @@ export const isExcluded = (path: string, prefixes: readonly string[]): boolean =
 
 /** Levenshtein edit distance, computed one row at a time. */
 export function levenshtein(a: string, b: string): number {
-  const first = Array.from({ length: b.length + 1 }, (_v, j) => j);
+  // Count characters, not UTF-16 units, so names with emoji compare correctly.
+  const charsB = [...b];
+  const first = Array.from({ length: charsB.length + 1 }, (_v, j) => j);
   const last = [...a].reduce<number[]>(
     (prev, charA, i) =>
-      [...b].reduce<number[]>(
+      charsB.reduce<number[]>(
         (row, charB, j) => [...row, Math.min(prev[j + 1] + 1, row[j] + 1, prev[j] + (charA === charB ? 0 : 1))],
         [i + 1]
       ),
     first
   );
-  return last[b.length];
+  return last[charsB.length];
 }
 
 /** Similarity from 0 (nothing alike) to 1 (identical). */
 export function similarity(a: string, b: string): number {
   if (a === b) return 1;
-  const longest = Math.max(a.length, b.length);
+  const longest = Math.max([...a].length, [...b].length);
   return longest === 0 ? 1 : (longest - levenshtein(a, b)) / longest;
 }
 
