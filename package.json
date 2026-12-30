@@ -1,17 +1,19 @@
 {
   "name": "broken-link-cleaner",
-  "version": "1.0.0",
+  "version": "1.2.1",
   "description": "Obsidian plugin that finds and cleans broken wikilinks.",
   "main": "main.js",
   "scripts": {
     "dev": "node esbuild.config.mjs",
-    "build": "tsc -noEmit -skipLibCheck && node esbuild.config.mjs production"
+    "build": "tsc -noEmit -skipLibCheck && node esbuild.config.mjs production",
+    "test": "node --import tsx --test tests/*.test.ts"
   },
   "license": "MIT",
   "devDependencies": {
     "@types/node": "^16.11.6",
     "esbuild": "0.17.3",
     "obsidian": "latest",
-    "typescript": "4.7.4"
+    "typescript": "4.7.4",
+    "tsx": "^4.23.18"
   }
 }

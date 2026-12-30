@@ -8,6 +8,17 @@ import {
   Setting,
   TFile,
 } from "obsidian";
+import {
+  Edit,
+  applyEdits,
+  bestMatch,
+  excludedPrefixes,
+  isExcluded,
+  pointsAtNote,
+  removalText,
+  retargetLink,
+  unresolvedWikilinks,
+} from "./links";
 
 interface CleanerSettings {
   excludeFolders: string;
@@ -30,9 +41,14 @@ interface BrokenLink {
   raw: string;
   target: string;
   line: number;
+  /** Where the link sits in the note, so only this occurrence is changed. */
+  start: number;
+  end: number;
   suggestion?: string;
   score?: number;
 }
+
+const plural = (n: number, word: string) => `${n} ${word}${n === 1 ? "" : "s"}`;
 
 export default class BrokenLinkCleaner extends Plugin {
   settings: CleanerSettings = DEFAULT_SETTINGS;
@@ -83,151 +99,99 @@ export default class BrokenLinkCleaner extends Plugin {
     new ReviewModal(this.app, this, broken).open();
   }
 
+  /**
+   * Broken wikilinks in the given notes, read from Obsidian's link index so that links inside code blocks are ignored,
+   * and resolved the way Obsidian resolves them, so links to images, PDFs and notes in subfolders count as working.
+   */
   async scan(onlyFiles?: TFile[]): Promise<BrokenLink[]> {
-    const allFiles = this.app.vault.getMarkdownFiles().filter((f) => !this.isExcluded(f.path));
-    const files = onlyFiles || allFiles;
+    const prefixes = excludedPrefixes(this.settings.excludeFolders);
+    const allFiles = this.app.vault.getMarkdownFiles().filter((f) => !isExcluded(f.path, prefixes));
+    const files = onlyFiles ?? allFiles;
     const names = allFiles.map((f) => f.basename);
-    const nameSet = new Set(
-      names.map((n) => (this.settings.ignoreCase ? n.toLowerCase() : n))
-    );
     const aliasSet = this.settings.respectAliases ? await this.collectAliases(allFiles) : new Set<string>();
-    const results: BrokenLink[] = [];
-    const linkRe = /\[\[([^\]|#]+)(?:#[^\]|]*)?(?:\|[^\]]*)?\]\]/g;
+    const fold = (text: string) => (this.settings.ignoreCase ? text.toLowerCase() : text);
 
-    for (const file of files) {
-      const content = await this.app.vault.cachedRead(file);
-      const lines = content.split("\n");
-      for (let i = 0; i < lines.length; i++) {
-        let match: RegExpExecArray | null;
-        linkRe.lastIndex = 0;
-        while ((match = linkRe.exec(lines[i])) !== null) {
-          const target = match[1].trim();
-          const key = this.settings.ignoreCase ? target.toLowerCase() : target;
-          if (!nameSet.has(key) && !aliasSet.has(key) && !this.existsAsPath(target)) {
-            const suggestion = this.bestMatch(target, names);
-            results.push({
-              file,
-              raw: match[0],
-              target,
-              line: i + 1,
-              suggestion: suggestion?.name,
-              score: suggestion?.score,
-            });
-          }
-        }
-      }
-    }
-    return results;
+    return files.flatMap((file) => {
+      const cache = this.app.metadataCache.getFileCache(file);
+      const refs = [...(cache?.links ?? []), ...(cache?.embeds ?? [])];
+      return unresolvedWikilinks(
+        refs,
+        (linkpath) => this.app.metadataCache.getFirstLinkpathDest(linkpath, file.path) !== null,
+        (target) => aliasSet.has(fold(target))
+      ).map(({ ref, target }): BrokenLink => {
+          const match = pointsAtNote(target)
+            ? bestMatch(target, names, this.settings.autoFixThreshold, this.settings.ignoreCase)
+            : null;
+          return {
+            file,
+            raw: ref.original,
+            target,
+            line: ref.position.start.line + 1,
+            start: ref.position.start.offset,
+            end: ref.position.end.offset,
+            suggestion: match?.name,
+            score: match?.score,
+          };
+        });
+    });
   }
 
   private async collectAliases(files: TFile[]): Promise<Set<string>> {
-    const aliases = new Set<string>();
-    for (const file of files) {
-      const cache = this.app.metadataCache.getFileCache(file);
-      const fm = cache?.frontmatter;
-      const raw = fm?.aliases;
-      if (!raw) continue;
-      const list = Array.isArray(raw) ? raw : [raw];
-      for (const a of list) {
-        const s = String(a).trim();
-        if (s) aliases.add(this.settings.ignoreCase ? s.toLowerCase() : s);
-      }
-    }
-    return aliases;
+    const aliases = files.flatMap((file) => {
+      const raw: unknown = this.app.metadataCache.getFileCache(file)?.frontmatter?.aliases;
+      if (!raw) return [];
+      return (Array.isArray(raw) ? raw : [raw]).map((a) => String(a).trim()).filter((a) => a !== "");
+    });
+    return new Set(aliases.map((a) => (this.settings.ignoreCase ? a.toLowerCase() : a)));
   }
 
-  private bestMatch(target: string, names: string[]): { name: string; score: number } | null {
-    let best: { name: string; score: number } | null = null;
-    const t = this.settings.ignoreCase ? target.toLowerCase() : target;
-    for (const name of names) {
-      const n = this.settings.ignoreCase ? name.toLowerCase() : name;
-      const score = this.similarity(t, n);
-      if (score >= this.settings.autoFixThreshold && (!best || score > best.score)) {
-        best = { name, score };
-      }
-    }
-    return best;
+  /** Write the edits note by note. Links whose text changed since the scan are left alone and counted as skipped. */
+  private async applyToNotes(items: { link: BrokenLink; replacement: string }[]): Promise<{ applied: number; skipped: number }> {
+    const byFile = items.reduce(
+      (map, item) => map.set(item.link.file, [...(map.get(item.link.file) ?? []), item]),
+      new Map<TFile, { link: BrokenLink; replacement: string }[]>()
+    );
+    const counts = await Promise.all(
+      [...byFile.entries()].map(async ([file, fileItems]) => {
+        const edits: Edit[] = fileItems.map(({ link, replacement }) => ({
+          start: link.start,
+          end: link.end,
+          expected: link.raw,
+          replacement,
+        }));
+        let applied = 0;
+        await this.app.vault.process(file, (data) => {
+          const result = applyEdits(data, edits);
+          applied = result.applied;
+          return result.text;
+        });
+        return applied;
+      })
+    );
+    const applied = counts.reduce((sum, n) => sum + n, 0);
+    return { applied, skipped: items.length - applied };
   }
 
-  private similarity(a: string, b: string): number {
-    if (a === b) return 1;
-    const longer = a.length > b.length ? a : b;
-    const shorter = a.length > b.length ? b : a;
-    if (longer.length === 0) return 1;
-    const dist = this.levenshtein(longer, shorter);
-    return (longer.length - dist) / longer.length;
-  }
-
-  private levenshtein(a: string, b: string): number {
-    const m = a.length;
-    const n = b.length;
-    const dp: number[][] = Array.from({ length: m + 1 }, () => Array(n + 1).fill(0));
-    for (let i = 0; i <= m; i++) dp[i][0] = i;
-    for (let j = 0; j <= n; j++) dp[0][j] = j;
-    for (let i = 1; i <= m; i++) {
-      for (let j = 1; j <= n; j++) {
-        const cost = a[i - 1] === b[j - 1] ? 0 : 1;
-        dp[i][j] = Math.min(dp[i - 1][j] + 1, dp[i][j - 1] + 1, dp[i - 1][j - 1] + cost);
-      }
-    }
-    return dp[m][n];
-  }
-
-  private existsAsPath(target: string): boolean {
-    const path = target.endsWith(".md") ? target : `${target}.md`;
-    return !!this.app.vault.getAbstractFileByPath(path);
-  }
-
-  private isExcluded(path: string): boolean {
-    const folders = this.settings.excludeFolders
-      .split(",")
-      .map((s) => s.trim())
-      .filter(Boolean);
-    return folders.some((f) => path.startsWith(f));
+  private report(verb: string, result: { applied: number; skipped: number }) {
+    const changed = result.skipped === 0 ? "" : ` ${plural(result.skipped, "link")} changed since the scan, so run it again.`;
+    new Notice(`${verb} ${plural(result.applied, "link")}.${changed}`);
   }
 
   async fixLinks(items: BrokenLink[]) {
-    const fixable = items.filter((i) => i.suggestion);
-    if (fixable.length === 0) {
+    const fixes = items.flatMap((link) => {
+      const replacement = link.suggestion ? retargetLink(link.raw, link.target, link.suggestion) : null;
+      return replacement === null ? [] : [{ link, replacement }];
+    });
+    if (fixes.length === 0) {
       new Notice("No fixable links selected");
       return;
     }
-    const byFile = new Map<string, BrokenLink[]>();
-    for (const item of fixable) {
-      const list = byFile.get(item.file.path) || [];
-      list.push(item);
-      byFile.set(item.file.path, list);
-    }
-    for (const [path, links] of byFile) {
-      const file = this.app.vault.getAbstractFileByPath(path);
-      if (!(file instanceof TFile)) continue;
-      let content = await this.app.vault.read(file);
-      for (const link of links) {
-        const fixed = link.raw.replace(link.target, link.suggestion || link.target);
-        content = content.split(link.raw).join(fixed);
-      }
-      await this.app.vault.modify(file, content);
-    }
-    new Notice(`Fixed ${fixable.length} link${fixable.length > 1 ? "s" : ""}`);
+    this.report("Fixed", await this.applyToNotes(fixes));
   }
 
+  /** Take the brackets off each link and keep its words. Embeds of missing files are removed entirely. */
   async removeLinks(items: BrokenLink[]) {
-    const byFile = new Map<string, BrokenLink[]>();
-    for (const item of items) {
-      const list = byFile.get(item.file.path) || [];
-      list.push(item);
-      byFile.set(item.file.path, list);
-    }
-    for (const [path, links] of byFile) {
-      const file = this.app.vault.getAbstractFileByPath(path);
-      if (!(file instanceof TFile)) continue;
-      let content = await this.app.vault.read(file);
-      for (const link of links) {
-        content = content.split(link.raw).join("");
-      }
-      await this.app.vault.modify(file, content);
-    }
-    new Notice(`Removed ${items.length} broken link${items.length > 1 ? "s" : ""}`);
+    this.report("Removed", await this.applyToNotes(items.map((link) => ({ link, replacement: removalText(link.raw) }))));
   }
 
   async loadSettings() {
@@ -299,12 +263,52 @@ class ReviewModal extends Modal {
     const removeBtn = buttonRow.createEl("button", { text: "Remove selected" });
     removeBtn.onclick = () => {
       const selected = checks.filter((c) => c.selected).map((c) => c.item);
-      void this.plugin.removeLinks(selected);
-      this.close();
+      if (selected.length === 0) {
+        new Notice("No links selected");
+        return;
+      }
+      new ConfirmRemoveModal(this.app, selected, () => {
+        void this.plugin.removeLinks(selected);
+        this.close();
+      }).open();
     };
 
     const cancelBtn = buttonRow.createEl("button", { text: "Cancel" });
     cancelBtn.onclick = () => this.close();
+  }
+
+  onClose() {
+    this.contentEl.empty();
+  }
+}
+
+/** Asks before removing links, and says what removing does. */
+class ConfirmRemoveModal extends Modal {
+  constructor(app: App, private links: BrokenLink[], private onConfirm: () => void) {
+    super(app);
+  }
+
+  onOpen() {
+    const { contentEl } = this;
+    const embeds = this.links.filter((l) => removalText(l.raw) === "").length;
+    this.titleEl.setText(`Remove ${plural(this.links.length, "broken link")}?`);
+    contentEl.createEl("p", {
+      text: "Each link loses its brackets and keeps its words, so [[Old note|the plan]] becomes the plan.",
+    });
+    if (embeds > 0) {
+      contentEl.createEl("p", { text: `${plural(embeds, "embed")} of a missing file will be removed entirely.` });
+    }
+    new Setting(contentEl)
+      .addButton((btn) => btn.setButtonText("Cancel").onClick(() => this.close()))
+      .addButton((btn) =>
+        btn
+          .setButtonText("Remove")
+          .setWarning()
+          .onClick(() => {
+            this.close();
+            this.onConfirm();
+          })
+      );
   }
 
   onClose() {
